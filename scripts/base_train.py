@@ -18,7 +18,7 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint
+from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, find_last_step
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from scripts.base_eval import evaluate_model
@@ -50,6 +50,10 @@ core_metric_max_per_task = 500 # examples per task in estimating the core metric
 sample_every = 2000 # every how many steps to sample from the model
 # Output
 model_tag = "" # optionally override the model tag for the output checkpoint directory name
+enable_checkpoints = True # save training checkpoints periodically
+checkpoint_interval_minutes = 30 # how often (wall clock minutes) to save checkpoints when enabled
+auto_resume = True # automatically resume from the most recent checkpoint if present
+resume_step = -1 # optionally force resuming from a specific checkpoint step (-1 = use latest available)
 # now allow CLI to override the settings via the configurator lol
 config_keys = [k for k,v in globals().items() if not k.startswith('_') and isinstance(v, (int, float, bool, str))]
 exec(open(os.path.join('nanochat', 'configurator.py')).read()) # overrides from command line or config file
@@ -137,6 +141,60 @@ train_loader = tokenizing_distributed_data_loader(device_batch_size, max_seq_len
 build_val_loader = lambda: tokenizing_distributed_data_loader(device_batch_size, max_seq_len, split="val")
 x, y = next(train_loader) # kick off load of the very first batch of data
 
+output_dirname = model_tag if model_tag else f"d{depth}" # e.g. d12
+checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+checkpoint_interval_seconds = checkpoint_interval_minutes * 60
+print0(
+    f"Checkpointing is {'enabled' if enable_checkpoints else 'disabled'}; directory: {checkpoint_dir}; interval: {checkpoint_interval_minutes} min"
+)
+
+start_step = 0
+last_checkpoint_time = time.time()
+last_val_bpb = None
+resumed_from_checkpoint = False
+total_training_time = 0
+
+if enable_checkpoints and auto_resume:
+    desired_step = resume_step if resume_step >= 0 else None
+    if desired_step is None:
+        try:
+            desired_step = find_last_step(checkpoint_dir)
+        except FileNotFoundError:
+            desired_step = None
+    if desired_step is not None:
+        try:
+            model_state, optimizer_state, meta_data = load_checkpoint(
+                checkpoint_dir, desired_step, device=device, load_optimizer=True
+            )
+            orig_model.load_state_dict(model_state, strict=True)
+            if optimizer_state is not None:
+                for opt, opt_state in zip(optimizers, optimizer_state):
+                    opt.load_state_dict(opt_state)
+            start_step = desired_step + 1
+            min_val_bpb = meta_data.get("min_val_bpb", float("inf"))
+            last_val_bpb = meta_data.get("val_bpb")
+            val_bpb = last_val_bpb if last_val_bpb is not None else float("inf")
+            total_training_time = meta_data.get("total_training_time", 0)
+            resumed_from_checkpoint = True
+            print0(
+                f"Resuming training from checkpoint step {desired_step} located at {checkpoint_dir}"
+            )
+        except FileNotFoundError:
+            print0(
+                f"Requested resume step {desired_step} not found in {checkpoint_dir}; starting from scratch"
+            )
+    else:
+        print0("No checkpoint found to resume from; starting new training run")
+elif auto_resume and enable_checkpoints is False:
+    print0("Auto-resume requested but checkpoints are disabled; starting new training run")
+else:
+    print0("Starting new training run")
+
+if resumed_from_checkpoint:
+    last_checkpoint_time = time.time()
+else:
+    val_bpb = float("inf")
+
 # -----------------------------------------------------------------------------
 # Set up hyperparameter schedulers
 
@@ -164,12 +222,12 @@ def get_muon_momentum(it):
 
 # -----------------------------------------------------------------------------
 # Training loop
-min_val_bpb = float("inf")
+min_val_bpb = float("inf") if not resumed_from_checkpoint else min_val_bpb
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
-total_training_time = 0 # total wall-clock time of training
+total_training_time = total_training_time if resumed_from_checkpoint else 0 # total wall-clock time of training
 # note that we run +1 steps only so that we can eval and save at the end
-for step in range(num_iterations + 1):
+for step in range(start_step, num_iterations + 1):
     last_step = step == num_iterations
     flops_so_far = num_flops_per_token * total_batch_size * step
 
@@ -189,6 +247,7 @@ for step in range(num_iterations + 1):
             "total_training_time": total_training_time,
             "val/bpb": val_bpb,
         })
+        last_val_bpb = val_bpb
         model.train()
 
     # once in a while: estimate the CORE metric (all ranks participate)
@@ -228,23 +287,32 @@ for step in range(num_iterations + 1):
         model.train()
 
     # save checkpoint at the end of the run (only on master process)
-    if master_process and last_step:
-        output_dirname = model_tag if model_tag else f"d{depth}" # e.g. d12
-        checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+    def maybe_save_checkpoint(reason, force=False):
+        if not master_process:
+            return
+        if not enable_checkpoints and not force:
+            return
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        print0(f"Saving checkpoint at step {step:05d} ({reason})")
         save_checkpoint(
             checkpoint_dir,
             step,
             orig_model.state_dict(),
-            [opt.state_dict() for opt in optimizers], # TODO: make sure saving across ranks is done correctly
+            [opt.state_dict() for opt in optimizers],
             {
                 "step": step,
-                "val_bpb": val_bpb, # loss at last step
+                "val_bpb": last_val_bpb,
+                "min_val_bpb": min_val_bpb,
+                "total_training_time": total_training_time,
                 "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
+                "user_config": user_config,
                 "device_batch_size": device_batch_size,
                 "max_seq_len": max_seq_len,
-            }
+            },
         )
+
+    if master_process and last_step:
+        maybe_save_checkpoint("final checkpoint", force=True)
 
     if last_step:
         break
@@ -302,6 +370,14 @@ for step in range(num_iterations + 1):
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
         })
+
+    if enable_checkpoints and master_process and not last_step:
+        now = time.time()
+        if now - last_checkpoint_time >= checkpoint_interval_seconds and step > 0:
+            maybe_save_checkpoint(
+                f"{checkpoint_interval_minutes} minute interval reached"
+            )
+            last_checkpoint_time = now
 
 # print a few more stats
 print0(f"Peak memory usage: {torch.cuda.max_memory_allocated() / 1024 / 1024:.2f}MiB")
